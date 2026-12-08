@@ -253,6 +253,12 @@ public class Person extends DBObject
 
   public String getName() { return name; }
 
+  /**
+   * The external ID for this person. For Schedules Direct sourced people this is the SD person ID
+   * (negative for aliases).
+   */
+  public int getExtID() { return extID; }
+
   public boolean equalsIgnoreCase(Person compare)
   {
     // The hash could be 0, but it's not going to be any more often than any other hash and in case

@@ -171,6 +171,32 @@ public class SDUtilsTest
     }
   }
 
+  @Test(groups = {"gson", "schedulesDirect", "stream"})
+  public void testHandleSDJsonErrorFromErrorStream() throws IOException
+  {
+    // SD answers a missing image with HTTP 404 and a JSON body (code 5000). getInputStream() throws on
+    // error statuses, so the JSON must be readable from an explicitly provided (error) stream.
+    String payload = "{\"response\":\"IMAGE_NOT_FOUND\",\"code\":5000,\"serverID\":\"20141201.web.1\",\"message\":\"Could not find requested image.\"}";
+    java.net.HttpURLConnection connection = mock(java.net.HttpURLConnection.class);
+    when(connection.getResponseCode()).thenReturn(404);
+    when(connection.getContentEncoding()).thenReturn(null);
+    ByteArrayInputStream errorStream = new ByteArrayInputStream(payload.getBytes(StandardCharsets.ISO_8859_1));
+
+    int code = SDUtils.handleSDJsonErrorFromHttpResponse(connection, errorStream);
+    assert code == 5000 : "Expected 5000, got " + code;
+  }
+
+  @Test(groups = {"gson", "schedulesDirect", "stream"})
+  public void testHandleSDJsonErrorFromNullStream() throws IOException
+  {
+    // getErrorStream() can return null when the error response has no body.
+    java.net.HttpURLConnection connection = mock(java.net.HttpURLConnection.class);
+    when(connection.getResponseCode()).thenReturn(404);
+
+    int code = SDUtils.handleSDJsonErrorFromHttpResponse(connection, null);
+    assert code == -9999 : "Expected -9999, got " + code;
+  }
+
   private static byte[] gzip(byte[] source) throws IOException
   {
     ByteArrayOutputStream outputStream = new ByteArrayOutputStream();

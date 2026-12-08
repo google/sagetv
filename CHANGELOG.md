@@ -1,6 +1,10 @@
 # Change Log
 
-## Next
+## Version 9.2.19 (2026-12-09)
+* Fix repeated requests for missing SD images: image errors returned with an HTTP error status (e.g. 5000 image not found) are now handled and cached
+* Refresh a person's headshots from SD during the EPG update when their stored image URLs no longer exist (error 5000)
+* SD image skip lists now retry entries after a configurable number of days (sdepg_core/image_skip_retry_days, default 60)
+* Recognize SD hosted images by domain instead of specific hosts so SD can move or rename image hosts without a SageTV release
 
 ## Version 9.2.18 (2026-11-02)
 * Add support for new Station Logo handling from schedules direct

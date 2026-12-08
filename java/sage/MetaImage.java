@@ -3281,29 +3281,41 @@ public class MetaImage
                 }
             }
             
-            is = myURLConn.getInputStream();
+            // Schedules Direct sends its image errors (e.g. 5000 IMAGE_NOT_FOUND) as JSON with an HTTP error
+            // status (404, 403, ...). getInputStream() throws on those, which skipped the JSON error handling
+            // below, so a missing image was never cached as blank and was re-requested on every load. Read the
+            // status first and, for an SD error, parse the JSON from the error stream instead.
+            int sdHttpStatus = 0;
+            if (isSDURL && myURLConn instanceof HttpURLConnection)
+              sdHttpStatus = ((HttpURLConnection) myURLConn).getResponseCode();
+            if (sdHttpStatus >= 400)
+              is = ((HttpURLConnection) myURLConn).getErrorStream();
+            else
+              is = myURLConn.getInputStream();
             if (myURLConn instanceof HttpURLConnection)
             {
               HttpURLConnection httpConn = (HttpURLConnection) myURLConn;
               if (isSDURL) {
-                  if ("application/json".equals(httpConn.getContentType())){
+                  if (sdHttpStatus >= 400 || "application/json".equals(httpConn.getContentType())){
                       //SD returned an error which is within the returned json
-                      int imageErrorCode = SDUtils.handleSDJsonErrorFromHttpResponse(httpConn);
+                      int imageErrorCode = SDUtils.handleSDJsonErrorFromHttpResponse(httpConn, is);
                       if(imageErrorCode==1004){ //no or invalid token
-                        is.close();
+                        if (is != null) is.close();
                         is = null;
                         break;
                       }else if(imageErrorCode==5000){ //image does not exist - do not ask again
+                        //record the dead URL so the next EPG update can refresh this person's images from SD
+                        SDRipper.recordDeadImageUrl(src.toString());
                         //create a blank image to store in cache so next request returns the blank rather than asking for an image that does not exist in SD
                         if (Sage.DBG) System.out.println("MetaImage.loadCacheFile: error 5000 - SD image does not exist - creating a blank image for the cache to avoid re-requesting");
                         is = SDUtils.createBlankImageInputStream(270,360,"jpg");
                         break;
                       }else if(imageErrorCode==5002 || imageErrorCode==5003 || imageErrorCode==5004){ //5002-max downloads, 5003-max downloads trial, 5004-max invalid URI errors
-                        is.close();
+                        if (is != null) is.close();
                         is = null;
                         break;
                       }else{
-                        is.close();
+                        if (is != null) is.close();
                         is = null;
                         break;
                       }
