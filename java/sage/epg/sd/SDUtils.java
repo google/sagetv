@@ -117,7 +117,21 @@ public class SDUtils
   }
   public static int handleSDJsonErrorFromHttpResponse(HttpURLConnection httpConn) throws IOException
   {
-    InputStream inputStream = getDecodedInputStream(httpConn.getContentEncoding(), httpConn.getInputStream());
+    return handleSDJsonErrorFromHttpResponse(httpConn, httpConn.getInputStream());
+  }
+
+  /**
+   * Same, reading the JSON from the given stream: the error stream when SD answered with an HTTP error status
+   * (getInputStream() throws for 4xx/5xx). A missing stream counts as an unknown error.
+   */
+  public static int handleSDJsonErrorFromHttpResponse(HttpURLConnection httpConn, InputStream rawStream) throws IOException
+  {
+    if (rawStream == null)
+    {
+      if (Sage.DBG) System.out.println("SDUtils.handleSDJsonErrorFromHttpResponse: HTTP " + httpConn.getResponseCode() + " with no body");
+      return -9999;
+    }
+    InputStream inputStream = getDecodedInputStream(httpConn.getContentEncoding(), rawStream);
     InputStreamReader reader = new InputStreamReader(inputStream, StandardCharsets.ISO_8859_1);
     JsonElement errorElement = GSON.fromJson(reader, JsonElement.class);
     if (errorElement instanceof JsonObject)

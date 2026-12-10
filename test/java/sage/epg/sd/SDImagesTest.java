@@ -144,31 +144,43 @@ public class SDImagesTest extends DeserializeTest
   @Test(groups = {"schedulesDirect", "images", "channelLogo" })
   public void sdLogoURLIdentificationTest() throws IOException
   {
-    String[] logoURLs = {
+    String[] sdURLs = {
       "https://logos.json.schedulesdirect.org/stationLogos/s28711_dark_360w_270h.png?v=c67e14989b4756c3c672",
       "https://LOGOS.JSON.SCHEDULESDIRECT.ORG/stationLogos/s28711.png",
-      "https://schedulesdirect-api20141201-logos.s3.dualstack.us-east-1.amazonaws.com/stationLogos/s28711_dark_360w_270h.png"
+      "https://schedulesdirect-api20141201-logos.s3.dualstack.us-east-1.amazonaws.com/stationLogos/s28711_dark_360w_270h.png",
+      // A renamed or new Schedules Direct host or path needs no SageTV release.
+      "https://cdn.json.schedulesdirect.org/stationLogos/s28711.png?v=c67e14989b4756c3c672",
+      "https://cdn.json.schedulesdirect.org/images/a/assets/p123.jpg?Expires=1&Signature=x&Key-Pair-Id=y",
+      "https://logos.json.schedulesdirect.org/other/s28711.png",
+      "https://images.schedulesdirect.org/s28711.png",
+      "https://schedulesdirect.org/s28711.png",
+      "https://logos.json.schedulesdirect.org./stationLogos/s28711.png",
+      "https://json.schedulesdirect.org/20141201/image/example.jpg",
+      // Schedules Direct S3 buckets, any naming style.
+      "https://schedulesdirect-api20141201-logos.s3.dualstack.us-east-1.amazonaws.com/other/s28711.png",
+      "https://schedulesdirect-api20141201.s3.us-east-1.amazonaws.com/assets/p123.jpg",
+      "https://schedulesdirect-api20141201.s3.amazonaws.com/assets/p123.jpg",
+      "https://s3.amazonaws.com/schedulesdirect/assets/stationLogos/s28711_h3_aa.png",
+      "https://s3.us-east-1.amazonaws.com/schedulesdirect-api20141201-logos/stationLogos/s28711.png"
     };
-    for (String url : logoURLs)
-      assert SDImages.isSDLogoURL(new java.net.URL(url)) : "SD logo not recognized: " + url;
+    for (String url : sdURLs)
+      assert SDImages.isSDLogoURL(new java.net.URL(url)) : "Schedules Direct URL not recognized: " + url;
 
     String[] otherURLs = {
       "http://logos.json.schedulesdirect.org/stationLogos/s28711.png",
-      "https://logos.json.schedulesdirect.org/other/s28711.png",
-      "https://schedulesdirect-api20141201-logos.s3.dualstack.us-east-1.amazonaws.com/other/s28711.png",
-      "https://s3.amazonaws.com/schedulesdirect/assets/stationLogos/s28711_h3_aa.png",
-      "https://schedulesdirect-api20141201.s3.us-east-1.amazonaws.com/assets/stationLogos/s28711.png",
+      "ftp://logos.json.schedulesdirect.org/stationLogos/s28711.png",
       "https://logos.json.schedulesdirect.org.example.com/stationLogos/s28711.png",
       "https://logos.json.schedulesdirect.org@other.example.com/stationLogos/s28711.png",
+      "https://notschedulesdirect.org/s28711.png",
+      "https://schedulesdirect.org.example.com/s28711.png",
       "https://other.example.com/stationLogos/s28711.png",
       "https://s3.amazonaws.com/other/assets/stationLogos/s28711.png",
-      "https://s3.amazonaws.com/schedulesdirect/assets/p123.jpg",
-      "https://schedulesdirect-api20141201.s3.us-east-1.amazonaws.com/assets/p123.jpg",
-      "https://json.schedulesdirect.org/20141201/image/example.jpg",
-      "ftp://logos.json.schedulesdirect.org/stationLogos/s28711.png"
+      "https://other-bucket.s3.us-east-1.amazonaws.com/schedulesdirect/s28711.png",
+      "https://schedulesdirect.example.com/s28711.png",
+      "https://schedulesdirect-fake.example.amazonaws.com.evil.example/s28711.png"
     };
     for (String url : otherURLs)
-      assert !SDImages.isSDLogoURL(new java.net.URL(url)) : "Unrelated URL recognized as SD logo: " + url;
+      assert !SDImages.isSDLogoURL(new java.net.URL(url)) : "Unrelated URL recognized as Schedules Direct: " + url;
     assert !SDImages.isSDLogoURL(null);
   }
 

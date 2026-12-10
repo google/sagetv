@@ -408,15 +408,60 @@ public class SDImages
     return returnValue;
   }
 
-  // Current logo servers; legacy storage prefixes above remain for decoding saved URLs.
-  private static final String LOGO_CDN_HOST = "logos.json.schedulesdirect.org";
-  private static final String LOGO_S3_HOST = "schedulesdirect-api20141201-logos.s3.dualstack.us-east-1.amazonaws.com";
+  // Schedules Direct image hosts. Station logos, and program images reached through the API's
+  // image redirect, are served from schedulesdirect.org and its subdomains (for example
+  // logos.json.schedulesdirect.org or cdn.json.schedulesdirect.org) and from Schedules Direct's
+  // S3 buckets, whose names start with "schedulesdirect". Matching on the domain rather than on
+  // one host name and path lets Schedules Direct move or rename image hosts and paths without a
+  // SageTV release. Legacy storage prefixes above remain for decoding saved URLs.
+  private static final String SD_DOMAIN = "schedulesdirect.org";
+  private static final String SD_S3_BUCKET_PREFIX = "schedulesdirect";
+  private static final String S3_DOMAIN = ".amazonaws.com";
 
+  /**
+   * Is this an image served by Schedules Direct? True for any https URL on schedulesdirect.org
+   * or one of its subdomains, or in a Schedules Direct S3 bucket (virtual-hosted
+   * {@code <bucket>.s3[...].amazonaws.com} or path-style {@code s3[...].amazonaws.com/<bucket>/}).
+   * Such images are requested with SageTV's User-Agent and are never loaded anonymously.
+   */
+  public static boolean isSDHostedURL(java.net.URL url)
+  {
+    if (url == null || !"https".equalsIgnoreCase(url.getProtocol()))
+      return false;
+    String host = url.getHost();
+    if (host == null || host.isEmpty())
+      return false;
+    host = host.toLowerCase(java.util.Locale.ROOT);
+    if (host.endsWith("."))
+      host = host.substring(0, host.length() - 1);
+
+    if (host.equals(SD_DOMAIN) || host.endsWith("." + SD_DOMAIN))
+      return true;
+
+    if (!host.endsWith(S3_DOMAIN))
+      return false;
+    // Path-style: s3.amazonaws.com/<bucket>/..., s3.<region>.amazonaws.com/<bucket>/...
+    if (host.startsWith("s3.") || host.startsWith("s3-"))
+    {
+      String path = url.getPath();
+      if (path == null || path.length() < 2)
+        return false;
+      int slash = path.indexOf('/', 1);
+      String bucket = slash == -1 ? path.substring(1) : path.substring(1, slash);
+      return bucket.toLowerCase(java.util.Locale.ROOT).startsWith(SD_S3_BUCKET_PREFIX);
+    }
+    // Virtual-hosted: <bucket>.s3.amazonaws.com, <bucket>.s3.<region>.amazonaws.com,
+    // <bucket>.s3.dualstack.<region>.amazonaws.com, <bucket>.s3-<region>.amazonaws.com
+    int s3 = host.indexOf(".s3.");
+    if (s3 == -1)
+      s3 = host.indexOf(".s3-");
+    return s3 > 0 && host.substring(0, s3).startsWith(SD_S3_BUCKET_PREFIX);
+  }
+
+  /** Kept for existing callers: the same test as {@link #isSDHostedURL(java.net.URL)}. */
   public static boolean isSDLogoURL(java.net.URL url)
   {
-    return url != null && "https".equals(url.getProtocol()) &&
-      (LOGO_CDN_HOST.equalsIgnoreCase(url.getHost()) || LOGO_S3_HOST.equalsIgnoreCase(url.getHost())) &&
-      url.getPath().startsWith("/stationLogos/");
+    return isSDHostedURL(url);
   }
 
   public static String decodeLogoURL(byte[] url, int logoID)

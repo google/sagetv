@@ -68,6 +68,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -118,6 +119,18 @@ public class SDRipper extends EPGDataSource
   private static final String FILE_SCHEDULE_MD5 = "sdmd5sched";
   private static final String FILE_IMAGE_PROGRAM_SKIP = "sdimgskipprog";
   private static final String FILE_IMAGE_PERSON_SKIP = "sdimgskipperson";
+  private static final String FILE_IMAGE_PERSON_REFRESH = "sdimgrefreshperson";
+  // Skip set entries older than this many days (or saved before timestamps were added) are retried
+  // since Schedules Direct may have images for them now. Set to 0 to never retry.
+  private static final String PROP_IMAGE_SKIP_RETRY_DAYS = PROP_PREFIX + "/image_skip_retry_days";
+  // The maximum number of celebrity image lookups performed per EPG pass when refreshing images
+  // for people whose stored image URLs no longer exist at Schedules Direct. Set to 0 to disable.
+  private static final String PROP_IMAGE_REFRESH_PER_PASS = PROP_PREFIX + "/person_image_refresh_per_pass";
+  // Bounds the refresh queue so a widespread failure cannot grow it unchecked.
+  private static final int MAX_IMAGE_REFRESH_QUEUE = 1000;
+  private static final Object imageRefreshLock = new Object();
+  // The dead image URLs waiting to be refreshed. Lazy loaded; guarded by imageRefreshLock.
+  private static Set<String> pendingImageRefreshUrls;
 
   public static final String SOURCE_LABEL = " (sdepg)";
   private static final String SOURCE_LINEUP_ID = "epg_sd_name";
@@ -1626,8 +1639,8 @@ public class SDRipper extends EPGDataSource
       Set<SDPerson> addedAliases = new HashSet<>();
       // Track image lookups that returned permanent errors so we do not re-request them repeatedly
       // during this update cycle.
-      final Set<String> noImageProgramDetails = loadImageSkipSet(FILE_IMAGE_PROGRAM_SKIP);
-      final Set<String> noImagePersonDetails = loadImageSkipSet(FILE_IMAGE_PERSON_SKIP);
+      final Map<String, Long> noImageProgramDetails = loadImageSkipSet(FILE_IMAGE_PROGRAM_SKIP);
+      final Map<String, Long> noImagePersonDetails = loadImageSkipSet(FILE_IMAGE_PERSON_SKIP);
       // If SD indicates image quota issues, stop image lookups for the remainder of this cycle.
       final java.util.concurrent.atomic.AtomicBoolean skipImageLookups = new java.util.concurrent.atomic.AtomicBoolean(false);
 
@@ -1998,7 +2011,7 @@ public class SDRipper extends EPGDataSource
                     byte imageURLs[][] = null;
 
                     if (!skipImageLookups.get() && !canGetSeries && programDetail.hasImageArtwork() &&
-                        !noImageProgramDetails.contains(extID))
+                        !noImageProgramDetails.containsKey(extID))
                     {
                       // Don't fail the show entry if there's an issue parsing the JSON for images.
                       try
@@ -2022,7 +2035,7 @@ public class SDRipper extends EPGDataSource
                                    imageCode == SDErrors.MAX_IMAGE_INVALID_URI_ERRORS.CODE ||
                                    imageCode == SDErrors.INVALID_PROGRAMID.CODE)
                           {
-                            noImageProgramDetails.add(imageLookupId);
+                            noImageProgramDetails.put(imageLookupId, Sage.time());
                           }
                           else if (imageCode == SDErrors.MAX_IMAGE_DOWNLOADS.CODE ||
                                    imageCode == SDErrors.MAX_IMAGE_DOWNLOADS_TRIAL.CODE)
@@ -2038,7 +2051,7 @@ public class SDRipper extends EPGDataSource
                             e.ERROR == SDErrors.MAX_IMAGE_INVALID_URI_ERRORS ||
                             e.ERROR == SDErrors.INVALID_PROGRAMID)
                         {
-                          noImageProgramDetails.add(extID);
+                          noImageProgramDetails.put(extID, Sage.time());
                         }
                         else if (e.ERROR == SDErrors.MAX_IMAGE_DOWNLOADS ||
                                  e.ERROR == SDErrors.MAX_IMAGE_DOWNLOADS_TRIAL)
@@ -2231,7 +2244,7 @@ public class SDRipper extends EPGDataSource
                     newID[1] = 'H';
                     //03-04-2025 jusjoken SD now allows lookup with all 14 characters so no longer shorten to 10
                     String imageLookupId = new String(newID);
-                    if (noImageProgramDetails.contains(imageLookupId))
+                    if (noImageProgramDetails.containsKey(imageLookupId))
                     {
                       singleLookup[0] = null;
                     }
@@ -2258,7 +2271,7 @@ public class SDRipper extends EPGDataSource
                                imageCode == SDErrors.MAX_IMAGE_INVALID_URI_ERRORS.CODE ||
                                imageCode == SDErrors.INVALID_PROGRAMID.CODE)
                       {
-                        noImageProgramDetails.add(imageLookupId);
+                        noImageProgramDetails.put(imageLookupId, Sage.time());
                       }
                       else if (imageCode == SDErrors.MAX_IMAGE_DOWNLOADS.CODE ||
                                imageCode == SDErrors.MAX_IMAGE_DOWNLOADS_TRIAL.CODE)
@@ -2436,7 +2449,7 @@ public class SDRipper extends EPGDataSource
                   byte headShotUrls[][];
                   if (lookupPersonId.length() > 0)
                   {
-                    if (skipImageLookups.get() || noImagePersonDetails.contains(lookupPersonId))
+                    if (skipImageLookups.get() || noImagePersonDetails.containsKey(lookupPersonId))
                     {
                       headShotUrls = Pooler.EMPTY_2D_BYTE_ARRAY;
                     }
@@ -2448,9 +2461,11 @@ public class SDRipper extends EPGDataSource
                       }
                       catch (SDException e)
                       {
-                        if (e.ERROR == SDErrors.IMAGE_NOT_FOUND || e.ERROR == SDErrors.MAX_IMAGE_INVALID_URI_ERRORS)
+                        // 2109 INVALID_PERSONID is what SD returns when it has no images for a person.
+                        if (e.ERROR == SDErrors.IMAGE_NOT_FOUND || e.ERROR == SDErrors.MAX_IMAGE_INVALID_URI_ERRORS ||
+                            e.ERROR == SDErrors.INVALID_PERSONID)
                         {
-                          noImagePersonDetails.add(lookupPersonId);
+                          noImagePersonDetails.put(lookupPersonId, Sage.time());
                         }
                         else if (e.ERROR == SDErrors.MAX_IMAGE_DOWNLOADS || e.ERROR == SDErrors.MAX_IMAGE_DOWNLOADS_TRIAL)
                         {
@@ -2600,6 +2615,25 @@ public class SDRipper extends EPGDataSource
       saveStationDayMd5Map(stationDayMd5s);
       // Save the md5 hashes for all programs.
       saveProgramMd5Map(programMd5Map);
+      // Refresh headshots for people whose stored image URLs no longer exist at Schedules Direct
+      // (MetaImage records these when an SD image request returns error 5000). Skipped when image
+      // lookups were already stopped by a rate limit error this pass.
+      if (!skipImageLookups.get())
+      {
+        try
+        {
+          refreshDeadPersonImages(wiz, noImagePersonDetails);
+        }
+        catch (Throwable t)
+        {
+          if (Sage.DBG)
+          {
+            System.out.println("SDEPG Unexpected exception refreshing dead person images: " + t);
+            t.printStackTrace(System.out);
+          }
+        }
+      }
+
       // Save image lookup skips so we can avoid retrying known invalid image requests.
       saveImageSkipSet(FILE_IMAGE_PROGRAM_SKIP, noImageProgramDetails);
       saveImageSkipSet(FILE_IMAGE_PERSON_SKIP, noImagePersonDetails);
@@ -3037,7 +3071,7 @@ public class SDRipper extends EPGDataSource
     return returnValue;
   }
 
-  private void saveImageSkipSet(String fileName, Set<String> values)
+  private void saveImageSkipSet(String fileName, Map<String, Long> values)
   {
     synchronized (fileName)
     {
@@ -3045,8 +3079,9 @@ public class SDRipper extends EPGDataSource
       try
       {
         writer = new BufferedWriter(new FileWriter(fileName));
-        for (String value : values)
+        for (Map.Entry<String, Long> entry : values.entrySet())
         {
+          String value = entry.getKey();
           if (value == null)
             continue;
 
@@ -3054,7 +3089,10 @@ public class SDRipper extends EPGDataSource
           if (trimmed.length() == 0)
             continue;
 
+          Long timestamp = entry.getValue();
           writer.write(trimmed);
+          writer.write('|');
+          writer.write(Long.toString(timestamp != null && timestamp > 0 ? timestamp : Sage.time()));
           writer.write(System.lineSeparator());
         }
 
@@ -3077,16 +3115,21 @@ public class SDRipper extends EPGDataSource
     }
   }
 
-  private Set<String> loadImageSkipSet(String fileName)
+  private Map<String, Long> loadImageSkipSet(String fileName)
   {
     synchronized (fileName)
     {
+      Map<String, Long> returnValue = new ConcurrentHashMap<String, Long>();
       File cacheFile = new File(fileName);
       if (!cacheFile.exists())
-        return new HashSet<String>();
+        return returnValue;
+
+      // Entries older than this many days (or from the old format without a timestamp) are dropped
+      // so the image lookup is retried, since Schedules Direct may have images for them now.
+      long retryDays = Sage.getLong(PROP_IMAGE_SKIP_RETRY_DAYS, 60);
+      long now = Sage.time();
 
       BufferedReader reader = null;
-      Set<String> returnValue = new HashSet<String>();
       try
       {
         reader = new BufferedReader(new FileReader(cacheFile));
@@ -3096,7 +3139,29 @@ public class SDRipper extends EPGDataSource
           if (line.length() == 0)
             continue;
 
-          returnValue.add(line);
+          String value = line;
+          long timestamp = 0;
+          int separator = line.lastIndexOf('|');
+          if (separator >= 0)
+          {
+            value = line.substring(0, separator);
+            try
+            {
+              timestamp = Long.parseLong(line.substring(separator + 1));
+            }
+            catch (NumberFormatException e)
+            {
+              timestamp = 0;
+            }
+          }
+
+          if (value.length() == 0)
+            continue;
+
+          if (retryDays > 0 && (timestamp <= 0 || now - timestamp > retryDays * Sage.MILLIS_PER_DAY))
+            continue;
+
+          returnValue.put(value, timestamp > 0 ? timestamp : now);
         }
       }
       catch (IOException e)
@@ -3115,6 +3180,275 @@ public class SDRipper extends EPGDataSource
       }
 
       return returnValue;
+    }
+  }
+
+  /**
+   * Record a Schedules Direct image URL that returned error 5000 (image does not exist) so the
+   * next EPG update can re-request the owning person's images from the celebrity metadata
+   * endpoint. Called by MetaImage when an SD image download fails with that error.
+   *
+   * @param url The image URL that Schedules Direct reported as not existing.
+   */
+  public static void recordDeadImageUrl(String url)
+  {
+    if (url == null || !url.startsWith(SDSession.URL_VERSIONED))
+      return;
+
+    synchronized (imageRefreshLock)
+    {
+      loadImageRefreshQueue();
+      if (pendingImageRefreshUrls.size() >= MAX_IMAGE_REFRESH_QUEUE || !pendingImageRefreshUrls.add(url))
+        return;
+
+      BufferedWriter writer = null;
+      try
+      {
+        writer = new BufferedWriter(new FileWriter(FILE_IMAGE_PERSON_REFRESH, true));
+        writer.write(url);
+        writer.write(System.lineSeparator());
+      }
+      catch (IOException e)
+      {
+        if (Sage.DBG) System.out.println("SDEPG Unable to append to " + FILE_IMAGE_PERSON_REFRESH + " error of: " + e.getMessage());
+      }
+      finally
+      {
+        if (writer != null)
+        {
+          try
+          {
+            writer.close();
+          } catch (IOException e) {}
+        }
+      }
+    }
+  }
+
+  // Must be called while holding imageRefreshLock.
+  private static void loadImageRefreshQueue()
+  {
+    if (pendingImageRefreshUrls != null)
+      return;
+
+    pendingImageRefreshUrls = new LinkedHashSet<String>();
+    File cacheFile = new File(FILE_IMAGE_PERSON_REFRESH);
+    if (!cacheFile.exists())
+      return;
+
+    BufferedReader reader = null;
+    try
+    {
+      reader = new BufferedReader(new FileReader(cacheFile));
+      String line;
+      while ((line = reader.readLine()) != null)
+      {
+        if (line.length() == 0)
+          continue;
+
+        pendingImageRefreshUrls.add(line);
+      }
+    }
+    catch (IOException e)
+    {
+      if (Sage.DBG) System.out.println("SDEPG Unable to load " + FILE_IMAGE_PERSON_REFRESH + " error of: " + e.getMessage());
+    }
+    finally
+    {
+      if (reader != null)
+      {
+        try
+        {
+          reader.close();
+        } catch (IOException e) {}
+      }
+    }
+  }
+
+  // Must be called while holding imageRefreshLock.
+  private static void saveImageRefreshQueue()
+  {
+    if (pendingImageRefreshUrls == null)
+      return;
+
+    BufferedWriter writer = null;
+    try
+    {
+      writer = new BufferedWriter(new FileWriter(FILE_IMAGE_PERSON_REFRESH));
+      for (String url : pendingImageRefreshUrls)
+      {
+        writer.write(url);
+        writer.write(System.lineSeparator());
+      }
+
+      writer.flush();
+    }
+    catch (IOException e)
+    {
+      if (Sage.DBG) System.out.println("SDEPG Unable to save " + FILE_IMAGE_PERSON_REFRESH + " error of: " + e.getMessage());
+    }
+    finally
+    {
+      if (writer != null)
+      {
+        try
+        {
+          writer.close();
+        } catch (IOException e) {}
+      }
+    }
+  }
+
+  /**
+   * Re-request headshot images for people whose stored image URLs Schedules Direct reported as not
+   * existing (error 5000). The URLs are recorded by MetaImage as they fail and are processed here
+   * where the session, error and rate limit handling already exist. The number of lookups per pass
+   * is limited to keep API usage low; anything left over is retried on the next pass.
+   */
+  private void refreshDeadPersonImages(Wizard wiz, Map<String, Long> noImagePersonDetails)
+  {
+    // getCelebrityImages() returns no images when this is set which would wrongly clear people.
+    if (Sage.getBoolean("sdepg_core/bypassCelebrityImages", false))
+      return;
+
+    int budget = Sage.getInt(PROP_IMAGE_REFRESH_PER_PASS, 100);
+    if (budget <= 0)
+      return;
+
+    List<String> queued;
+    synchronized (imageRefreshLock)
+    {
+      loadImageRefreshQueue();
+      if (pendingImageRefreshUrls.isEmpty())
+        return;
+
+      queued = new ArrayList<String>(pendingImageRefreshUrls);
+    }
+
+    if (Sage.DBG) System.out.println("SDEPG Attempting to refresh person images for " +
+      queued.size() + " dead image URL" + (queued.size() == 1 ? "" : "s") + "...");
+
+    // Resolve all of the queued URLs to the people referencing them in one pass over the table.
+    Set<String> queuedSet = new HashSet<String>(queued);
+    Map<String, List<Person>> urlToPeople = new HashMap<String, List<Person>>();
+    for (Person person : wiz.getAllPeople())
+    {
+      if (person == null || person.getExtID() == 0)
+        continue;
+
+      for (int i = 0; i < 2; i++)
+      {
+        String url = person.getImageURL(i == 1);
+        if (url == null || !queuedSet.contains(url))
+          continue;
+
+        List<Person> owners = urlToPeople.get(url);
+        if (owners == null)
+        {
+          owners = new ArrayList<Person>();
+          urlToPeople.put(url, owners);
+        }
+        if (!owners.contains(person))
+          owners.add(person);
+      }
+    }
+
+    int lookups = 0;
+    boolean stopped = false;
+    Set<String> doneUrls = new HashSet<String>();
+    // Cache lookups by person ID within this pass since multiple rows/URLs can share one person.
+    Map<Integer, byte[][]> refreshedUrls = new HashMap<Integer, byte[][]>();
+
+    outer:
+    for (String url : queued)
+    {
+      if (abort || !enabled)
+      {
+        stopped = true;
+        break;
+      }
+
+      List<Person> owners = urlToPeople.get(url);
+      if (owners == null)
+      {
+        // No person references this URL anymore; nothing to refresh.
+        doneUrls.add(url);
+        continue;
+      }
+
+      for (Person owner : owners)
+      {
+        // The absolute ext ID is the Schedules Direct person ID (negative for aliases).
+        int personId = Math.abs(owner.getExtID());
+        String personIdString = String.valueOf(personId);
+        byte newUrls[][] = refreshedUrls.get(personId);
+        if (newUrls == null)
+        {
+          if (noImagePersonDetails.containsKey(personIdString))
+          {
+            newUrls = Pooler.EMPTY_2D_BYTE_ARRAY;
+          }
+          else
+          {
+            if (lookups >= budget)
+            {
+              stopped = true;
+              break outer;
+            }
+            lookups++;
+            try
+            {
+              newUrls = SDImages.encodeHeadShots(ensureSession().getCelebrityImages(personIdString));
+              if (newUrls.length == 0)
+                noImagePersonDetails.put(personIdString, Sage.time());
+            }
+            catch (SDException e)
+            {
+              SDSageSession.writeDebugException(e);
+              // 2109 INVALID_PERSONID is what SD returns when it has no images for a person.
+              if (e.ERROR == SDErrors.IMAGE_NOT_FOUND || e.ERROR == SDErrors.MAX_IMAGE_INVALID_URI_ERRORS ||
+                  e.ERROR == SDErrors.INVALID_PERSONID)
+              {
+                noImagePersonDetails.put(personIdString, Sage.time());
+                newUrls = Pooler.EMPTY_2D_BYTE_ARRAY;
+              }
+              else
+              {
+                // Rate limited or another error; stop and leave the rest queued for the next pass.
+                if (e.ERROR == SDErrors.MAX_IMAGE_DOWNLOADS || e.ERROR == SDErrors.MAX_IMAGE_DOWNLOADS_TRIAL)
+                  setExceptionTimeout(e.ERROR);
+                if (Sage.DBG) System.out.println("SDEPG Stopping person image refresh due to error: " + e.ERROR);
+                stopped = true;
+                break outer;
+              }
+            }
+            catch (IOException e)
+            {
+              if (Sage.DBG) System.out.println("SDEPG Stopping person image refresh due to error: " + e);
+              stopped = true;
+              break outer;
+            }
+          }
+          refreshedUrls.put(personId, newUrls);
+        }
+
+        // Updating with empty URLs clears the dead links so the UI stops requesting them.
+        wiz.addPerson(owner.getName(), owner.getExtID(), 0, 0, "", Pooler.EMPTY_SHORT_ARRAY,
+          Pooler.EMPTY_STRING_ARRAY, newUrls, DBObject.MEDIA_MASK_TV);
+      }
+
+      doneUrls.add(url);
+    }
+
+    if (Sage.DBG) System.out.println("SDEPG Person image refresh processed " + doneUrls.size() +
+      " URL" + (doneUrls.size() == 1 ? "" : "s") + " using " + lookups +
+      " lookup" + (lookups == 1 ? "" : "s") +
+      (stopped ? " (stopped early; remaining URLs will be retried on the next pass)" : ""));
+
+    synchronized (imageRefreshLock)
+    {
+      pendingImageRefreshUrls.removeAll(doneUrls);
+      saveImageRefreshQueue();
     }
   }
 
